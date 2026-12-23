@@ -1,0 +1,399 @@
+/**
+ * Peerless Performance Systems: coach menu for one athlete's app sheet.
+ * Every athlete has their own copy of this file (and of the app), so nothing here asks which athlete.
+ *
+ * Install: in Google Sheets, Extensions > Apps Script. Replace everything there with this file, save, then reload the sheet.
+ * A "Peerless" menu appears next to Help. Copies of the file made from the template keep the script.
+ *
+ * Set up this athlete   once per new copy: fills the Athlete tab, clears the sample data, lays out week 1.
+ * Start next week       copies the latest week forward with the athlete's numbers cleared.
+ * Review latest week    fills the Coach Review tab.
+ * Fix formulas          re-applies the calculated (grey) columns to every row.
+ * Rows typed by hand get their calculated columns automatically once the first key field (Week, Event, Movement, Test) is filled.
+ */
+
+const COPY_COLUMNS = {
+  Sets: ['Week', 'Day', 'Order', 'Type', 'Movement', 'Set', 'Rx Reps', 'Rx RPE', 'Rx %', '% Of', 'Rx Text', 'Cue'],
+};
+const FORMULA_TABLES = ['Sets', 'Sessions', 'Weeks', 'Competitions', 'Targets', 'Tests'];
+const DATA_TABLES = ['Weeks', 'Sessions', 'Sets', 'Competitions', 'Targets', 'Tests'];
+const TRIGGER_COLUMN = { Sets: 'Week', Sessions: 'Week', Weeks: 'Week', Competitions: 'Event', Targets: 'Movement', Tests: 'Test' };
+const TEMPLATE_LABEL_COLUMN = 52;                     // column AZ on _Templates names each template row
+const DAY_OFFSETS = {1: [0], 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 5], 5: [0, 1, 2, 4, 5], 6: [0, 1, 2, 3, 4, 5], 7: [0, 1, 2, 3, 4, 5, 6]};
+const SAMPLE_EMAIL_DOMAIN = '@example.com';            // the template's sample athlete; a file still using it can be set up
+const BRAND = '#8E3A26';
+
+/* ------------------------------------------------------------------ menu */
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Peerless')
+    .addItem('Set up this athlete…', 'showSetup')
+    .addItem('Start next week', 'menuStartNextWeek')
+    .addItem('Review latest week', 'menuReview')
+    .addSeparator()
+    .addItem('Fix formulas on all rows', 'fixAllFormulas')
+    .addToUi();
+}
+
+function menuStartNextWeek() {
+  const ui = SpreadsheetApp.getUi();
+  try {
+    const p = profile_(), last = latestWeek_();
+    if (!last) throw new Error('There is no week 1 yet. Use Peerless > Set up this athlete first.');
+    if (ui.alert('Start week ' + (last + 1) + ' for ' + (p.name || 'this athlete') + '?',
+                 'Week ' + last + '\'s program is copied forward with the logged numbers left blank.', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+    ui.alert(startNextWeek());
+  } catch (err) { ui.alert(err.message); }
+}
+
+function menuReview() {
+  const ui = SpreadsheetApp.getUi();
+  try { ss_().toast(buildReview(), 'Peerless', 5); } catch (err) { ui.alert(err.message); }
+}
+
+/* ------------------------------------------------------------------ table helpers */
+function ss_() { return SpreadsheetApp.getActiveSpreadsheet(); }
+
+function table_(name) {
+  const sh = ss_().getSheetByName(name);
+  if (!sh) throw new Error('The "' + name + '" tab is missing.');
+  const lastCol = sh.getLastColumn();
+  const headers = sh.getRange(1, 1, 1, lastCol).getValues()[0].map(String);
+  const idx = {};
+  headers.forEach(function (h, i) { if (h) idx[h] = i; });
+  const lastRow = sh.getLastRow();
+  const rows = lastRow > 1 ? sh.getRange(2, 1, lastRow - 1, lastCol).getValues() : [];
+  return { sh: sh, name: name, headers: headers, idx: idx, rows: rows, lastRow: lastRow };
+}
+
+function col_(t, header) {
+  if (!(header in t.idx)) throw new Error('Column "' + header + '" is missing on the ' + t.name + ' tab.');
+  return t.idx[header];
+}
+
+function templateFormulas_(name) {
+  const sh = ss_().getSheetByName('_Templates');
+  if (!sh) throw new Error('The hidden _Templates tab is missing, so formulas cannot be copied.');
+  const labels = sh.getRange(1, TEMPLATE_LABEL_COLUMN, sh.getLastRow(), 1).getValues();
+  let row = -1;
+  for (let i = 0; i < labels.length; i++) if (labels[i][0] === name) { row = i + 1; break; }
+  if (row < 0) throw new Error('No formula template for ' + name + '.');
+  const formulas = sh.getRange(row, 1, 1, TEMPLATE_LABEL_COLUMN - 1).getFormulasR1C1()[0];
+  const out = [];
+  formulas.forEach(function (f, i) { if (f) out.push([i + 1, f]); });
+  return out;
+}
+
+function applyFormulas_(name, sh, startRow, count) {
+  if (count <= 0) return;
+  templateFormulas_(name).forEach(function (pair) {
+    sh.getRange(startRow, pair[0], count, 1).setFormulaR1C1(pair[1]);
+  });
+}
+
+/** Append rows given as {header: value} objects. Returns the first new row number. */
+function appendRows_(name, objects) {
+  const t = table_(name);
+  const start = t.lastRow + 1;
+  if (!objects.length) return start;
+  const need = start + objects.length - 1 - t.sh.getMaxRows();
+  if (need > 0) t.sh.insertRowsAfter(t.sh.getMaxRows(), need);
+  const values = objects.map(function (o) {
+    return t.headers.map(function (h) { return Object.prototype.hasOwnProperty.call(o, h) ? o[h] : ''; });
+  });
+  t.sh.getRange(start, 1, values.length, t.headers.length).setValues(values);
+  if (FORMULA_TABLES.indexOf(name) >= 0) applyFormulas_(name, t.sh, start, values.length);
+  return start;
+}
+
+/** Empty a table below its header. Rows stay in place (Sheets won't delete every row), so new rows start at row 2 again. */
+function clearTable_(name) {
+  const sh = ss_().getSheetByName(name);
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
+}
+
+/* ------------------------------------------------------------------ dates and the athlete */
+function addDays_(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+function parseDate_(s) {
+  const m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) throw new Error('Use a date like 2026-10-05.');
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+function nextMonday_() {
+  const t = new Date(); const d = new Date(t.getFullYear(), t.getMonth(), t.getDate());
+  const add = (8 - d.getDay()) % 7 || 7;
+  return addDays_(d, add);
+}
+function fmtDate_(d) {
+  return d instanceof Date ? Utilities.formatDate(d, Session.getScriptTimeZone(), 'EEE MMM d') : '';
+}
+function esc_(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+function profile_() {
+  const a = table_('Athlete');
+  const r = a.rows[0] || [];
+  const g = function (h) { return h in a.idx ? r[a.idx[h]] : ''; };
+  return { name: String(g('Name') || ''), email: String(g('Email') || '').trim().toLowerCase(), units: String(g('Units') || 'lb') };
+}
+function isFresh_(p) { return !p.email || p.email.slice(-SAMPLE_EMAIL_DOMAIN.length) === SAMPLE_EMAIL_DOMAIN; }
+function latestWeek_() {
+  const wk = table_('Weeks');
+  const weeks = wk.rows.map(function (r) { return Number(r[col_(wk, 'Week')]) || 0; });
+  return weeks.length ? Math.max.apply(null, weeks) : 0;
+}
+
+/* ------------------------------------------------------------------ set up this athlete */
+function setUpAthlete(f) {
+  const name = String(f.name || '').trim();
+  const email = String(f.email || '').trim().toLowerCase();
+  if (!name) throw new Error('Add the athlete\'s name.');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error('That email doesn\'t look right. It must match the one the athlete signs in with.');
+  const current = profile_();
+  if (!isFresh_(current) && latestWeek_() > 0) {
+    throw new Error('This file already belongs to ' + (current.name || current.email) + '. Set up only runs on a fresh copy of the template, ' +
+                    'so their data is safe. To change their details, edit the Athlete tab.');
+  }
+  const days = Math.max(1, Math.min(7, parseInt(f.days, 10) || 3));
+  const units = f.units === 'kg' ? 'kg' : 'lb';
+  const plate = Number(f.plate) > 0 ? Number(f.plate) : (units === 'kg' ? 2.5 : 5);
+  const start = f.start ? parseDate_(f.start) : nextMonday_();
+  const rowsPerDay = Math.max(1, Math.min(20, parseInt(f.rows, 10) || 6));
+
+  DATA_TABLES.forEach(clearTable_);
+  clearTable_('Athlete');
+  appendRows_('Athlete', [{ 'Name': name, 'Email': email, 'Units': units, 'Plate Increment': plate,
+                            'Goals': f.goals || '', 'Injury History': f.injuries || '' }]);
+  const review = ss_().getSheetByName('Coach Review');
+  if (review) review.clear();
+
+  appendRows_('Weeks', [{ 'Week': 1, 'Start Date': start, 'Phase': f.phase || '' }]);
+  const titles = String(f.titles || '').split(',').map(function (s) { return s.trim(); }).filter(String);
+  appendRows_('Sessions', DAY_OFFSETS[days].map(function (off, i) {
+    return { 'Week': 1, 'Day': i + 1, 'Date': addDays_(start, off), 'Title': titles[i] || ('Day ' + (i + 1)) };
+  }));
+  const sets = [];
+  for (let d = 1; d <= days; d++) {
+    for (let o = 1; o <= rowsPerDay; o++) sets.push({ 'Week': 1, 'Day': d, 'Order': o, 'Set': 1, 'Type': o <= 2 ? 'Main' : 'Accessory' });
+  }
+  const first = appendRows_('Sets', sets);
+  const sh = ss_().getSheetByName('Sets');
+  sh.activate();
+  sh.getRange(first, 1, sets.length, sh.getLastColumn()).activate();
+  return 'This file is now ' + name + '\'s. Week 1 has ' + days + ' training days with ' + rowsPerDay +
+         ' empty rows each on Sets (selected now). Last step: in AppSheet, share this athlete\'s app with ' + email + '.';
+}
+
+/* ------------------------------------------------------------------ next week */
+function removeEmptyProgramRows_(week) {
+  const t = table_('Sets');
+  const W = col_(t, 'Week'), M = col_(t, 'Movement'), R = col_(t, 'Weight');
+  for (let i = t.rows.length - 1; i >= 0; i--) {
+    const r = t.rows[i];
+    if (Number(r[W]) === week && String(r[M]).trim() === '' && r[R] === '') t.sh.deleteRow(i + 2);
+  }
+}
+
+function startNextWeek() {
+  const wk = table_('Weeks');
+  const last = latestWeek_();
+  if (!last) throw new Error('There is no week 1 yet. Use Peerless > Set up this athlete first.');
+  const next = last + 1;
+  const lastWeek = wk.rows.filter(function (r) { return Number(r[col_(wk, 'Week')]) === last; })[0];
+
+  const sets = table_('Sets');
+  const S = function (h) { return col_(sets, h); };
+  const newSets = sets.rows
+    .filter(function (r) { return Number(r[S('Week')]) === last && String(r[S('Movement')]).trim() !== ''; })
+    .map(function (r) {
+      const o = {};
+      COPY_COLUMNS.Sets.forEach(function (h) { o[h] = r[S(h)]; });
+      o['Week'] = next;
+      return o;
+    });
+  if (!newSets.length) throw new Error('Week ' + last + ' has no program rows to copy. Write that week on Sets first.');
+  removeEmptyProgramRows_(last);                   // tidy unused rows only once we know the copy will go ahead
+
+  const ses = table_('Sessions');
+  const C = function (h) { return col_(ses, h); };
+  const newSessions = ses.rows
+    .filter(function (r) { return Number(r[C('Week')]) === last; })
+    .map(function (r) {
+      const d = r[C('Date')];
+      return { 'Week': next, 'Day': r[C('Day')], 'Date': d instanceof Date ? addDays_(d, 7) : '', 'Title': r[C('Title')], 'Warm-up': r[C('Warm-up')] };
+    });
+  const startDate = lastWeek[col_(wk, 'Start Date')];
+
+  appendRows_('Weeks', [{ 'Week': next, 'Start Date': startDate instanceof Date ? addDays_(startDate, 7) : '', 'Phase': lastWeek[col_(wk, 'Phase')] }]);
+  appendRows_('Sessions', newSessions);
+  const first = appendRows_('Sets', newSets);
+  const sh = ss_().getSheetByName('Sets');
+  sh.activate();
+  sh.getRange(first, 1, newSets.length, sh.getLastColumn()).activate();
+  const p = profile_();
+  return 'Week ' + next + ' is ready' + (p.name ? ' for ' + p.name : '') + ': ' + newSets.length + ' program rows and ' +
+         newSessions.length + ' training days. The new rows are selected on Sets. Edit the prescriptions there.';
+}
+
+/* ------------------------------------------------------------------ review */
+function buildReview(week) {
+  const who = profile_();
+  week = Number(week) || latestWeek_();
+  if (!week) throw new Error('There are no weeks to review yet.');
+  const u = who.units;
+
+  const wk = table_('Weeks'), ses = table_('Sessions'), sets = table_('Sets'), comps = table_('Competitions'), tg = table_('Targets');
+  const W = function (h) { return col_(wk, h); }, C = function (h) { return col_(ses, h); }, S = function (h) { return col_(sets, h); };
+  const weekRows = wk.rows.filter(function (r) { return r[W('Week')] !== ''; })
+    .sort(function (a, b) { return Number(a[W('Week')]) - Number(b[W('Week')]); });
+  const thisWeek = weekRows.filter(function (r) { return Number(r[W('Week')]) === week; })[0];
+  if (!thisWeek) throw new Error('There is no week ' + week + '.');
+  const prevWeek = weekRows.filter(function (r) { return Number(r[W('Week')]) === week - 1; })[0];
+  const n = function (v) { return v === '' || v == null ? '' : v; };
+
+  const out = [], bold = [], heads = [];
+  const line = function (arr) { out.push(arr); };
+  const title = function (t) { line([t]); bold.push(out.length); };
+  const header = function (arr) { line(arr); heads.push(out.length); };
+
+  line(['Coach Review: ' + (who.name || 'athlete')]); bold.push(1);
+  line(['Week ' + week + (thisWeek[W('Phase')] ? ' · ' + thisWeek[W('Phase')] : '') +
+        (thisWeek[W('Start Date')] instanceof Date ? ' · starting ' + fmtDate_(thisWeek[W('Start Date')]) : '')]);
+  line(['']);
+
+  const days = ses.rows.filter(function (r) { return Number(r[C('Week')]) === week; })
+    .sort(function (a, b) { return Number(a[C('Day')]) - Number(b[C('Day')]); });
+  const bw = thisWeek[W('Avg Body Weight')], bwPrev = prevWeek ? prevWeek[W('Avg Body Weight')] : '';
+  const upcoming = comps.rows.filter(function (r) { return r[col_(comps, 'Event')] !== '' && Number(r[col_(comps, 'Days Out')]) >= 0; })
+    .sort(function (a, b) { return Number(a[col_(comps, 'Days Out')]) - Number(b[col_(comps, 'Days Out')]); })[0];
+  title('THIS WEEK');
+  header(['Sessions', 'Readiness', 'Body weight (' + u + ')', 'Change', 'Weekly load', '4-week avg', 'Load ratio', 'Status', 'Tonnage (' + u + ')', 'PRs', 'Next event']);
+  line([n(thisWeek[W('Sessions Done')]) + ' of ' + days.length, n(thisWeek[W('Avg Readiness')]), n(bw),
+        (bw !== '' && bwPrev !== '') ? bw - bwPrev : '', n(thisWeek[W('Weekly Load')]), n(thisWeek[W('4-Week Avg Load')]),
+        n(thisWeek[W('Load Ratio')]), n(thisWeek[W('Load Status')]), n(thisWeek[W('Tonnage')]), n(thisWeek[W('PRs')]),
+        upcoming ? upcoming[col_(comps, 'Event')] + ' in ' + upcoming[col_(comps, 'Days Out')] + ' days' : 'None scheduled']);
+  line(['']);
+
+  title('CHECK-INS AND COMMENTS');
+  header(['Day', 'Date', 'Title', 'Body wt', 'Sleep', 'Stress', 'Soreness', 'Readiness', 'Session RPE', 'Minutes', 'Load', 'Comments']);
+  days.forEach(function (r) {
+    line([r[C('Day')], fmtDate_(r[C('Date')]), r[C('Title')], n(r[C('Body Weight')]), n(r[C('Sleep')]), n(r[C('Stress')]),
+          n(r[C('Soreness')]), n(r[C('Readiness')]), n(r[C('Session RPE')]), n(r[C('Minutes')]), n(r[C('Session Load')]),
+          r[C('Comments')] || '']);
+  });
+  line(['']);
+
+  const mine = sets.rows.filter(function (r) { return Number(r[S('Week')]) === week && String(r[S('Movement')]).trim() !== ''; })
+    .sort(function (a, b) { return (a[S('Day')] - b[S('Day')]) || (a[S('Order')] - b[S('Order')]) || (a[S('Set')] - b[S('Set')]); });
+  title('MAIN LIFTS');
+  header(['Day', 'Movement', 'Set', 'Prescribed', 'Target', 'Weight', 'Reps', 'RPE', 'e1RM', 'Last e1RM', 'PR', 'Athlete note']);
+  mine.filter(function (r) { return r[S('Type')] === 'Main'; }).forEach(function (r) {
+    line([r[S('Day')], r[S('Movement')], r[S('Set')], r[S('Rx')], n(r[S('Target')]), n(r[S('Weight')]), n(r[S('Reps')]), n(r[S('RPE')]),
+          n(r[S('e1RM')]), n(r[S('Last e1RM')]), r[S('PR')] || '', r[S('Athlete Note')] || '']);
+  });
+  line(['']);
+  title('ACCESSORIES');
+  header(['Day', 'Movement', 'Prescribed', 'Weight', 'Done', 'Athlete note']);
+  mine.filter(function (r) { return r[S('Type')] !== 'Main'; }).forEach(function (r) {
+    line([r[S('Day')], r[S('Movement')], r[S('Rx')], n(r[S('Weight')]), r[S('Done')] === true ? 'Yes' : 'No', r[S('Athlete Note')] || '']);
+  });
+  line(['']);
+
+  title('TARGETS');
+  header(['Movement', 'Target (' + u + ')', 'Best e1RM', 'Latest e1RM', '% of target']);
+  tg.rows.filter(function (r) { return r[col_(tg, 'Movement')] !== ''; }).forEach(function (r) {
+    line([r[col_(tg, 'Movement')], n(r[col_(tg, 'Target e1RM')]), n(r[col_(tg, 'Best e1RM')]), n(r[col_(tg, 'Latest e1RM')]),
+          r[col_(tg, '% of Target')] === '' ? '' : Math.round(r[col_(tg, '% of Target')] * 1000) / 10 + '%']);
+  });
+  line(['']);
+
+  title('LAST 6 WEEKS');
+  header(['Week', 'Phase', 'Sessions', 'Body wt', 'Readiness', 'Weekly load', 'Load ratio', 'Status', 'Tonnage', 'PRs']);
+  weekRows.filter(function (r) { return Number(r[W('Week')]) <= week; }).slice(-6).forEach(function (r) {
+    line([r[W('Week')], r[W('Phase')], n(r[W('Sessions Done')]), n(r[W('Avg Body Weight')]), n(r[W('Avg Readiness')]),
+          n(r[W('Weekly Load')]), n(r[W('Load Ratio')]), n(r[W('Load Status')]), n(r[W('Tonnage')]), n(r[W('PRs')])]);
+  });
+
+  const width = Math.max.apply(null, out.map(function (r) { return r.length; }));
+  const grid = out.map(function (r) { const c = r.slice(); while (c.length < width) c.push(''); return c; });
+  let sh = ss_().getSheetByName('Coach Review');
+  if (!sh) sh = ss_().insertSheet('Coach Review');
+  sh.clear();
+  sh.getRange(1, 1, grid.length, width).setValues(grid);
+  sh.getRange(1, 1, grid.length, width).setNumberFormat('0.##');
+  sh.getRange(1, 1).setFontSize(15);
+  bold.forEach(function (r) { sh.getRange(r, 1).setFontWeight('bold').setFontColor(BRAND); });
+  heads.forEach(function (r) { sh.getRange(r, 1, 1, width).setFontWeight('bold').setBackground('#191813').setFontColor('#FFFFFF'); });
+  sh.activate();
+  return 'Coach Review now shows week ' + week + '.';
+}
+
+/* ------------------------------------------------------------------ formulas */
+function fixAllFormulas() {
+  FORMULA_TABLES.forEach(function (name) {
+    const sh = ss_().getSheetByName(name);
+    if (sh && sh.getLastRow() > 1) applyFormulas_(name, sh, 2, sh.getLastRow() - 1);
+  });
+  ss_().toast('Calculated columns re-applied on every tab.', 'Peerless', 5);
+}
+
+/** Rows typed by hand get their calculated columns as soon as the table's first key field is filled. */
+function onEdit(e) {
+  try {
+    const sh = e.range.getSheet();
+    const name = sh.getName();
+    if (FORMULA_TABLES.indexOf(name) < 0 || e.range.getRow() < 2) return;
+    const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+    const trigCol = headers.indexOf(TRIGGER_COLUMN[name]) + 1;
+    if (trigCol < 1) return;
+    const firstFormulaCol = templateFormulas_(name)[0][0];
+    const r0 = e.range.getRow(), count = e.range.getNumRows();
+    const vals = sh.getRange(r0, trigCol, count, 1).getValues();
+    const has = sh.getRange(r0, firstFormulaCol, count, 1).getFormulas();
+    for (let i = 0; i < count; i++) {
+      if (vals[i][0] !== '' && !has[i][0]) applyFormulas_(name, sh, r0 + i, 1);
+    }
+  } catch (err) {
+    // never interrupt typing
+  }
+}
+
+/* ------------------------------------------------------------------ dialog */
+const DIALOG_CSS = '<style>body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:14px;color:#191813;margin:0}' +
+  'form{display:grid;gap:10px}label{display:grid;gap:4px;font-weight:600;font-size:13px}' +
+  'input,select,textarea{font:inherit;padding:8px;border:1px solid #DEDAD1;border-radius:8px;font-weight:400}' +
+  '.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.hint{color:#6B6660;font-weight:400;font-size:12px}' +
+  '.warn{background:#FBF1EE;border-radius:8px;padding:8px 10px;font-size:12px;color:#6B2A1B}' +
+  'button{background:' + BRAND + ';color:#fff;border:0;border-radius:8px;padding:10px 16px;font-weight:600;font-size:14px;cursor:pointer}' +
+  'button:disabled{opacity:.5}#msg{font-size:13px;min-height:18px}#msg.err{color:#B42318}</style>';
+
+function showSetup() {
+  const p = profile_();
+  if (!isFresh_(p) && latestWeek_() > 0) {
+    SpreadsheetApp.getUi().alert('This file already belongs to ' + (p.name || p.email) + '. Set up only runs on a fresh copy of the template. ' +
+                                 'To change their details, edit the Athlete tab.');
+    return;
+  }
+  const html = DIALOG_CSS +
+    '<form id="f">' +
+    '<div class="warn">Run this once on a new athlete\'s copy. It clears the sample data and lays out week 1.</div>' +
+    '<label>Name<input name="name" required></label>' +
+    '<label>Email <span class="hint">the one they will sign in to the app with</span><input name="email" type="email" required></label>' +
+    '<div class="row"><label>Units<select name="units"><option>lb</option><option>kg</option></select></label>' +
+    '<label>Plate increment<input name="plate" type="number" step="0.5" placeholder="5 lb or 2.5 kg"></label></div>' +
+    '<div class="row"><label>Training days per week<select name="days"><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option></select></label>' +
+    '<label>Week 1 starts<input name="start" type="date"></label></div>' +
+    '<label>Day titles <span class="hint">optional, comma separated: Lower, Upper, Events</span><input name="titles"></label>' +
+    '<div class="row"><label>Phase<input name="phase" placeholder="GPP"></label>' +
+    '<label>Empty rows per day<input name="rows" type="number" value="6" min="1" max="20"></label></div>' +
+    '<label>Goals<textarea name="goals" rows="2"></textarea></label>' +
+    '<label>Injury history<input name="injuries"></label>' +
+    '<button id="b" type="submit">Set up athlete</button><div id="msg"></div></form>' +
+    '<script>document.getElementById("f").addEventListener("submit",function(e){e.preventDefault();' +
+    'var b=document.getElementById("b"),m=document.getElementById("msg");b.disabled=true;m.className="";m.textContent="Setting up…";' +
+    'var o={};new FormData(e.target).forEach(function(v,k){o[k]=v;});' +
+    'google.script.run.withSuccessHandler(function(t){m.textContent=t;b.textContent="Done";})' +
+    '.withFailureHandler(function(err){m.className="err";m.textContent=err.message;b.disabled=false;}).setUpAthlete(o);});</script>';
+  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(460).setHeight(690), 'Set up this athlete');
+}
